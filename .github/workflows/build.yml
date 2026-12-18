@@ -1,0 +1,476 @@
+name: Build Maya APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts << 'MAYA_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Maya"
+          include(":app")
+          MAYA_EOF
+          cat > build.gradle.kts << 'MAYA_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          MAYA_EOF
+          cat > gradle.properties << 'MAYA_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          MAYA_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts << 'MAYA_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          
+          android {
+              namespace = "com.maya.assistant"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.maya.assistant"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          MAYA_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'MAYA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Maya"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          MAYA_EOF
+          mkdir -p app/src/main/java/com/maya/assistant
+          cat > app/src/main/java/com/maya/assistant/MainActivity.kt << 'MAYA_EOF'
+          package com.maya.assistant
+          
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.AlarmClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+          
+          class MainActivity : Activity(), TextToSpeech.OnInitListener {
+          
+              private lateinit var web: WebView
+              private var tts: TextToSpeech? = null
+              private var rec: SpeechRecognizer? = null
+              private val model = "claude-haiku-5-5"
+          
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  web.setBackgroundColor(0xFF1B0F1F.toInt())
+                  setContentView(web)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  web.addJavascriptInterface(Bridge(), "Android")
+                  web.loadUrl("file:///android_asset/index.html")
+                  tts = TextToSpeech(this, this)
+                  requestPermissions(
+                      arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CALL_PHONE),
+                      1
+                  )
+              }
+          
+              override fun onInit(status: Int) {
+                  if (status != TextToSpeech.SUCCESS) return
+                  tts?.setLanguage(Locale("hi", "IN"))
+                  tts?.setPitch(1.25f)
+                  tts?.setSpeechRate(0.95f)
+                  try {
+                      val hindi = tts?.voices?.filter { it.locale.language == "hi" }
+                      val pick = hindi?.firstOrNull { it.name.contains("hia") || it.name.contains("female", true) }
+                          ?: hindi?.firstOrNull()
+                      if (pick != null) tts?.setVoice(pick)
+                  } catch (e: Exception) {
+                  }
+              }
+          
+              private fun js(code: String) {
+                  runOnUiThread { web.evaluateJavascript(code, null) }
+              }
+          
+              private fun q(s: String): String = JSONObject.quote(s)
+          
+              inner class Bridge {
+                  @JavascriptInterface
+                  fun speak(t: String) {
+                      runOnUiThread { tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "maya") }
+                  }
+          
+                  @JavascriptInterface
+                  fun stopSpeak() {
+                      runOnUiThread { tts?.stop() }
+                  }
+          
+                  @JavascriptInterface
+                  fun listen() {
+                      runOnUiThread { startListen() }
+                  }
+          
+                  @JavascriptInterface
+                  fun ask(payload: String) {
+                      Thread { callClaude(payload) }.start()
+                  }
+          
+                  @JavascriptInterface
+                  fun act(json: String) {
+                      runOnUiThread { doAct(json) }
+                  }
+              }
+          
+              private fun startListen() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      js("onListenError(" + q("Mic ki permission do, phir dobara dabao") + ")")
+                      return
+                  }
+                  tts?.stop()
+                  rec?.destroy()
+                  rec = SpeechRecognizer.createSpeechRecognizer(this)
+                  rec?.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) {
+                          js("onListening()")
+                      }
+          
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+          
+                      override fun onError(e: Int) {
+                          js("onListenError(" + q("Sun nahi paayi, phir bolo (code " + e + ")") + ")")
+                      }
+          
+                      override fun onResults(r: Bundle?) {
+                          val l = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                          js("onHeard(" + q(l?.firstOrNull() ?: "") + ")")
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                  rec?.startListening(i)
+              }
+          
+              private fun callClaude(payload: String) {
+                  try {
+                      val p = JSONObject(payload)
+                      val body = JSONObject()
+                      body.put("model", model)
+                      body.put("max_tokens", 600)
+                      body.put("system", p.getString("system"))
+                      body.put("messages", p.getJSONArray("messages"))
+                      val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.setRequestProperty("content-type", "application/json")
+                      c.setRequestProperty("x-api-key", p.getString("key"))
+                      c.setRequestProperty("anthropic-version", "2023-06-01")
+                      c.connectTimeout = 20000
+                      c.readTimeout = 45000
+                      c.doOutput = true
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val code = c.responseCode
+                      val stream = if (code in 200..299) c.inputStream else c.errorStream
+                      val txt = stream.bufferedReader().use { it.readText() }
+                      if (code in 200..299) {
+                          val t = JSONObject(txt).getJSONArray("content").getJSONObject(0).getString("text")
+                          js("onAnswer(" + q(t) + ")")
+                      } else {
+                          js("onAskError(" + q("Error " + code + ": " + txt.take(200)) + ")")
+                      }
+                  } catch (e: Exception) {
+                      js("onAskError(" + q("Internet ya key ki dikkat: " + e.message) + ")")
+                  }
+              }
+          
+              private fun doAct(s: String) {
+                  try {
+                      val a = JSONObject(s)
+                      val type = a.optString("type")
+                      val num = a.optString("number").replace(Regex("[^0-9+]"), "")
+                      val query = a.optString("query")
+                      when (type) {
+                          "call" -> {
+                              if (num.isEmpty()) {
+                                  js("onNote(" + q("Number nahi mila, number bata do") + ")")
+                              } else if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+                                  startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + num)))
+                              } else {
+                                  startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + num)))
+                              }
+                          }
+                          "sms" -> {
+                              val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + num))
+                              i.putExtra("sms_body", a.optString("text"))
+                              startActivity(i)
+                          }
+                          "whatsapp" -> {
+                              val u = "https://wa.me/" + num.replace("+", "") + "?text=" + Uri.encode(a.optString("text"))
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                          }
+                          "youtube" -> {
+                              val u = "https://www.youtube.com/results?search_query=" + Uri.encode(query)
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                          }
+                          "search" -> {
+                              val u = "https://www.google.com/search?q=" + Uri.encode(query)
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                          }
+                          "maps" -> {
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(query))))
+                          }
+                          "alarm" -> {
+                              val i = Intent(AlarmClock.ACTION_SET_ALARM)
+                              i.putExtra(AlarmClock.EXTRA_HOUR, a.optInt("hour"))
+                              i.putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute"))
+                              i.putExtra(AlarmClock.EXTRA_MESSAGE, "Maya")
+                              i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                              startActivity(i)
+                          }
+                          "timer" -> {
+                              val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                              i.putExtra(AlarmClock.EXTRA_LENGTH, a.optInt("seconds", 60))
+                              i.putExtra(AlarmClock.EXTRA_MESSAGE, "Maya")
+                              i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                              startActivity(i)
+                          }
+                          "torch" -> {
+                              val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+                              cm.setTorchMode(cm.cameraIdList[0], a.optBoolean("on", true))
+                          }
+                          "open_app" -> {
+                              val pm = packageManager
+                              var launch: Intent? = null
+                              for (info in pm.getInstalledApplications(0)) {
+                                  val label = pm.getApplicationLabel(info).toString()
+                                  if (label.contains(query, true)) {
+                                      val li = pm.getLaunchIntentForPackage(info.packageName)
+                                      if (li != null) {
+                                          launch = li
+                                          break
+                                      }
+                                  }
+                              }
+                              if (launch != null) startActivity(launch) else js("onNote(" + q("Wo app nahi mila") + ")")
+                          }
+                      }
+                  } catch (e: Exception) {
+                      js("onNote(" + q("Ye kaam nahi ho paaya: " + e.message) + ")")
+                  }
+              }
+          
+              override fun onDestroy() {
+                  tts?.shutdown()
+                  rec?.destroy()
+                  super.onDestroy()
+              }
+          }
+          MAYA_EOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html << 'MAYA_EOF'
+          <!doctype html>
+          <html lang="hi">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Maya</title>
+          <style>
+          :root{--bg:#1b0f1f;--card:#2b1a31;--rose:#ff7eb3;--gold:#ffd6a5;--txt:#fbeef5;--mute:#b79ac0}
+          *{box-sizing:border-box}
+          html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,sans-serif}
+          .screen{height:100%;display:flex;flex-direction:column;align-items:center;padding:14px 16px}
+          .hide{display:none!important}
+          h1{font-size:44px;margin:40px 0 4px;color:var(--rose)}
+          p.s{color:var(--mute);margin:0 0 18px;text-align:center}
+          #dots{display:flex;gap:12px;margin-bottom:22px}
+          #dots i{width:14px;height:14px;border-radius:50%;border:2px solid var(--rose)}
+          #dots i.f{background:var(--rose)}
+          #kp{display:grid;grid-template-columns:repeat(3,72px);gap:12px}
+          #kp button{height:62px;border-radius:50%;border:0;background:var(--card);color:var(--txt);font-size:24px}
+          header{display:flex;width:100%;align-items:center;gap:8px}
+          header b{flex:1;font-size:24px;color:var(--rose)}
+          header button{background:var(--card);color:var(--mute);border:0;border-radius:18px;padding:6px 12px;font-size:13px}
+          #log{flex:1;width:100%;overflow-y:auto;margin:10px 0;display:flex;flex-direction:column;gap:8px}
+          .m{max-width:85%;padding:8px 12px;border-radius:16px;line-height:1.35;font-size:17px}
+          .m.u{align-self:flex-end;background:var(--rose);color:#2a0f1c}
+          .m.a{align-self:flex-start;background:var(--card)}
+          #st{color:var(--gold);min-height:22px;font-size:15px;text-align:center}
+          #orb{width:112px;height:112px;border-radius:50%;border:0;margin:10px 0;background:radial-gradient(circle at 35% 30%,#ffd6e8,var(--rose) 55%,#a63a76);box-shadow:0 0 30px rgba(255,126,179,.55);font-size:40px}
+          #orb.lis{transform:scale(1.12);box-shadow:0 0 54px rgba(255,126,179,.9)}
+          .row{display:flex;gap:8px;width:100%}
+          input{flex:1;border-radius:20px;border:1px solid #4a3152;background:var(--card);color:var(--txt);padding:10px 14px;font-size:16px;width:100%}
+          .btn{border:0;border-radius:20px;background:var(--rose);color:#2a0f1c;padding:10px 18px;font-size:16px;font-weight:700}
+          </style>
+          </head>
+          <body>
+          <div id="lock" class="screen">
+            <h1>Maya</h1>
+            <p class="s" id="lp"></p>
+            <div id="dots"><i></i><i></i><i></i><i></i></div>
+            <div id="kp"></div>
+          </div>
+          <div id="keyscr" class="screen hide">
+            <h1>Maya</h1>
+            <p class="s">Anthropic API key daalo. Ye sirf is phone mein rahegi.</p>
+            <div class="row"><input id="ki" type="password" placeholder="sk-ant-..."></div>
+            <p></p>
+            <button class="btn" id="ks">Save karo</button>
+          </div>
+          <div id="app" class="screen hide">
+            <header><b>Maya</b><button id="mute">Awaaz chalu</button><button id="kb">Key badlo</button><button id="forget">Yaad mitao</button></header>
+            <div id="log"></div>
+            <div id="st"></div>
+            <button id="orb" aria-label="Maya se baat karo">&#127908;</button>
+            <div class="row"><input id="tx" placeholder="Ya yahan likhkar baat karo"><button class="btn" id="sd">Bhejo</button></div>
+          </div>
+          <script>
+          const $=i=>document.getElementById(i),L=localStorage;
+          const g=(k,d)=>{try{const v=JSON.parse(L.getItem(k));return v===null||v===undefined?d:v}catch(e){return d}};
+          const sv=(k,v)=>{try{L.setItem(k,JSON.stringify(v))}catch(e){}};
+          function hs(s){let h=5381;s='maya:'+s;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;for(let i=0;i<9999;i++)h=(h*31+i)|0;return String(h)}
+          let P=g('p',''),K=g('k',''),H=g('h',[]),N=g('n',[]),C=g('c',{});
+          let pin='',stage=P?'enter':'set',first='',busy=false,muted=false;
+          function lt(){$('lp').textContent=stage==='enter'?'Apna PIN daalo':stage==='set'?'Naya 4 ank ka PIN banao':'Wahi PIN dobara daalo'}
+          function dots(){[...$('dots').children].forEach((d,i)=>d.classList.toggle('f',i<pin.length))}
+          ['1','2','3','4','5','6','7','8','9','','0','\u232B'].forEach(k=>{const b=document.createElement('button');b.textContent=k;if(!k)b.style.visibility='hidden';b.onclick=()=>press(k);$('kp').appendChild(b)});
+          function press(k){
+            if(k==='\u232B')pin=pin.slice(0,-1);else if(pin.length<4)pin+=k;
+            dots();if(pin.length<4)return;
+            const h=hs(pin);
+            if(stage==='enter'){if(h===P)openApp();else $('lp').textContent='Galat PIN, phir se koshish karo'}
+            else if(stage==='set'){first=h;stage='confirm';lt()}
+            else{if(h===first){P=h;sv('p',P);openApp()}else{stage='set';$('lp').textContent='PIN match nahi hua, naya banao'}}
+            pin='';dots();
+          }
+          lt();
+          function openApp(){$('lock').classList.add('hide');if(!K)$('keyscr').classList.remove('hide');else showApp()}
+          $('ks').onclick=()=>{const v=$('ki').value.trim();if(v.length>20){K=v;sv('k',K);$('keyscr').classList.add('hide');showApp()}};
+          $('kb').onclick=()=>{$('app').classList.add('hide');$('keyscr').classList.remove('hide')};
+          function showApp(){$('app').classList.remove('hide');$('log').textContent='';H.slice(-8).forEach(m=>bub(m.r,m.t));
+            if(!H.length){const t='\u0928\u092E\u0938\u094D\u0924\u0947! \u092E\u0948\u0902 \u092E\u093E\u092F\u093E \u0939\u0942\u0901\u0964 \u092C\u094B\u0932\u094B, \u0906\u091C \u0915\u094D\u092F\u093E \u0915\u093E\u092E \u0915\u0930\u0942\u0901?';bub('a',t);speak(t)}
+            st('Mic dabao aur bolo')}
+          function bub(r,t){const d=document.createElement('div');d.className='m '+r;d.textContent=t;$('log').appendChild(d);$('log').scrollTop=1e6}
+          function st(t){$('st').textContent=t}
+          function speak(t){if(!muted&&window.Android)Android.speak(t)}
+          $('mute').onclick=()=>{muted=!muted;$('mute').textContent=muted?'Awaaz band':'Awaaz chalu';if(muted&&window.Android)Android.stopSpeak()};
+          $('forget').onclick=()=>{const b=$('forget');if(b.dataset.s){H=[];N=[];sv('h',H);sv('n',N);$('log').textContent='';bub('a','\u0920\u0940\u0915 \u0939\u0948, \u092E\u0948\u0902\u0928\u0947 \u0938\u092C \u092D\u0941\u0932\u093E \u0926\u093F\u092F\u093E\u0964');b.textContent='Yaad mitao';delete b.dataset.s}else{b.dataset.s=1;b.textContent='Pakka? Dobara dabao'}};
+          const SYS='Tum Maya ho: ek pyari, hansmukh, samajhdaar ladki, user ki apni dost aur personal saathi, sirf is ek insaan ki seva ke liye. Hamesha Hindi mein (Devanagari lipi) ek asli ladki ki tarah bolchaal wali zubaan mein baat karo: apnepan se, thodi mazaakiya aur pyari, user ko tum kaho, kabhi kabhi yaar ya arre jaise shabd, aur ladki ki tarah (main karti hoon). Jawab chhota rakho, 1 se 3 vaakya, kyunki tum bolkar sunaogi. Emoji aur markdown mat likho. Agar user phone ka koi kaam bole to reply mein batao ki kar rahi ho aur action bharo. Action types: call (name ya number), sms (number, text), whatsapp (number, text), youtube (query), search (query), maps (query), alarm (hour 0-23, minute), timer (seconds), torch (on true ya false), open_app (query: app ka naam), save_contact (name, number), none. Sirf JSON do, aur kuch nahi: {"reply":"tumhara jawab","remember":"user ke baare mein nayi zaroori baat, warna khaali string","action":{"type":"none","name":"","number":"","query":"","text":"","hour":0,"minute":0,"seconds":0,"on":true}}';
+          function send(t){
+            t=(t||'').trim();if(!t||busy)return;
+            busy=true;bub('u',t);H.push({r:'u',t:t});st('Maya soch rahi hai\u2026');
+            const msgs=H.slice(-13).map(m=>({role:m.r==='u'?'user':'assistant',content:m.t}));
+            while(msgs.length&&msgs[0].role!=='user')msgs.shift();
+            const sys=SYS+'\n\nAbhi ka samay: '+new Date().toString()+'\nSaved contacts: '+Object.keys(C).join(', ')+'\nYaad ki hui baatein: '+(N.join('; ')||'kuch nahi');
+            Android.ask(JSON.stringify({key:K,system:sys,messages:msgs}));
+          }
+          function onAnswer(t){
+            busy=false;let o=null;
+            try{o=JSON.parse(t.replace(/```json|```/g,'').trim())}catch(e){}
+            let r=t,a=null;
+            if(o&&o.reply){r=o.reply;a=o.action;if(o.remember&&o.remember.trim()){N.push(o.remember.trim());N=N.slice(-40);sv('n',N)}}
+            bub('a',r);H.push({r:'a',t:r});H=H.slice(-60);sv('h',H);speak(r);st('Mic dabao aur bolo');
+            if(a&&a.type&&a.type!=='none')run(a);
+          }
+          function run(a){
+            const nm=String(a.name||'').toLowerCase();
+            if(a.type==='save_contact'){if(nm&&a.number){C[nm]=a.number;sv('c',C)}return}
+            if(!a.number&&nm&&C[nm])a.number=C[nm];
+            Android.act(JSON.stringify(a));
+          }
+          function onAskError(m){busy=false;st(m);bub('a','\u26A0 '+m)}
+          function onNote(m){bub('a',m)}
+          function onHeard(t){$('orb').classList.remove('lis');if(t)send(t);else st('Kuch sunai nahi diya, phir bolo')}
+          function onListening(){$('orb').classList.add('lis');st('Maya sun rahi hai\u2026')}
+          function onListenError(m){$('orb').classList.remove('lis');st(m)}
+          $('orb').onclick=()=>{if(!busy)Android.listen()};
+          $('sd').onclick=()=>{const v=$('tx').value;$('tx').value='';send(v)};
+          $('tx').onkeydown=e=>{if(e.key==='Enter')$('sd').click()};
+          </script>
+          </body>
+          </html>
+          MAYA_EOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Maya-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
